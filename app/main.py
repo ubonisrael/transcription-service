@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -51,6 +52,7 @@ def log_flow_error(event: str, **details: Any) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    await asyncio.to_thread(get_model)
     task = asyncio.create_task(queue_consumer_loop())
     try:
         yield
@@ -70,13 +72,24 @@ def get_model() -> WhisperModel:
     model_size = os.getenv("WHISPER_MODEL_SIZE", "small")
     device = os.getenv("WHISPER_DEVICE", "cpu")
     compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+    started_at = time.perf_counter()
     log_flow(
         "transcription.model.loading",
         modelSize=model_size,
         device=device,
         computeType=compute_type,
+        cacheDir=os.getenv("HF_HOME") or os.getenv("HUGGINGFACE_HUB_CACHE") or "/root/.cache/huggingface",
+        hfHubDisableXet=os.getenv("HF_HUB_DISABLE_XET"),
     )
-    return WhisperModel(model_size, device=device, compute_type=compute_type)
+    model = WhisperModel(model_size, device=device, compute_type=compute_type)
+    log_flow(
+        "transcription.model.loaded",
+        modelSize=model_size,
+        device=device,
+        computeType=compute_type,
+        elapsedSeconds=round(time.perf_counter() - started_at, 2),
+    )
+    return model
 
 
 @lru_cache(maxsize=1)
@@ -153,6 +166,7 @@ async def transcribe(file: UploadFile = File(...)) -> dict:
 
 
 def transcribe_file(file_path: str, meeting_id: str | None) -> dict:
+    started_at = time.perf_counter()
     log_flow(
         "transcription.model.started",
         meetingId=meeting_id,
@@ -176,6 +190,7 @@ def transcribe_file(file_path: str, meeting_id: str | None) -> dict:
         language=info.language,
         transcriptCharacters=len(text),
         segmentCount=len(normalized_segments),
+        elapsedSeconds=round(time.perf_counter() - started_at, 2),
     )
 
     return {
