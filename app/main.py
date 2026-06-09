@@ -4,6 +4,7 @@ import logging
 import os
 import tempfile
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,32 @@ logging.basicConfig(level=logging.INFO)
 
 TRANSCRIPTION_REQUEST_QUEUE = "transcription:requests"
 TRANSCRIPTION_RESULT_QUEUE = "transcription:results"
+
+
+def log_flow(event: str, **details: Any) -> None:
+    logger.info(
+        json.dumps(
+            {
+                "service": "transcription-service",
+                "event": event,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                **details,
+            }
+        )
+    )
+
+
+def log_flow_error(event: str, **details: Any) -> None:
+    logger.error(
+        json.dumps(
+            {
+                "service": "transcription-service",
+                "event": event,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                **details,
+            }
+        )
+    )
 
 
 @asynccontextmanager
@@ -43,6 +70,12 @@ def get_model() -> WhisperModel:
     model_size = os.getenv("WHISPER_MODEL_SIZE", "small")
     device = os.getenv("WHISPER_DEVICE", "cpu")
     compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+    log_flow(
+        "transcription.model.loading",
+        modelSize=model_size,
+        device=device,
+        computeType=compute_type,
+    )
     return WhisperModel(model_size, device=device, compute_type=compute_type)
 
 
@@ -82,20 +115,49 @@ async def transcribe(file: UploadFile = File(...)) -> dict:
     suffix = Path(file.filename or "recording").suffix or ".audio"
 
     try:
+      log_flow(
+          "http.transcribe.received",
+          filename=file.filename,
+          contentType=file.content_type,
+      )
       with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
           temp_path = temp_file.name
+          bytes_written = 0
           while chunk := await file.read(1024 * 1024):
               temp_file.write(chunk)
+              bytes_written += len(chunk)
 
-      return transcribe_file(temp_path)
+      log_flow(
+          "http.transcribe.file_buffered",
+          filename=file.filename,
+          bytesWritten=bytes_written,
+      )
+      result = transcribe_file(temp_path, meeting_id=None)
+      log_flow(
+          "http.transcribe.completed",
+          filename=file.filename,
+          transcriptCharacters=len(result["text"]),
+          segmentCount=len(result["segments"]),
+      )
+      return result
     except Exception as exc:
+      log_flow_error(
+          "http.transcribe.failed",
+          filename=file.filename,
+          error=str(exc),
+      )
       raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
       if "temp_path" in locals():
           Path(temp_path).unlink(missing_ok=True)
 
 
-def transcribe_file(file_path: str) -> dict:
+def transcribe_file(file_path: str, meeting_id: str | None) -> dict:
+    log_flow(
+        "transcription.model.started",
+        meetingId=meeting_id,
+        filePath=file_path,
+    )
     segments, info = get_model().transcribe(file_path, vad_filter=True)
     normalized_segments = [
         {
@@ -108,6 +170,14 @@ def transcribe_file(file_path: str) -> dict:
     ]
     text = " ".join(segment["text"] for segment in normalized_segments)
 
+    log_flow(
+        "transcription.model.completed",
+        meetingId=meeting_id,
+        language=info.language,
+        transcriptCharacters=len(text),
+        segmentCount=len(normalized_segments),
+    )
+
     return {
         "text": text,
         "segments": normalized_segments,
@@ -116,7 +186,7 @@ def transcribe_file(file_path: str) -> dict:
 
 
 async def queue_consumer_loop() -> None:
-    logger.info("Listening for transcription requests on %s", TRANSCRIPTION_REQUEST_QUEUE)
+    log_flow("redis.transcription_request.listener_started", queue=TRANSCRIPTION_REQUEST_QUEUE)
     while True:
         try:
             item = await asyncio.to_thread(
@@ -129,11 +199,24 @@ async def queue_consumer_loop() -> None:
 
             _queue_name, raw_payload = item
             payload = json.loads(raw_payload)
+            log_flow(
+                "redis.transcription_request.received",
+                meetingId=payload.get("meetingId"),
+                queue=TRANSCRIPTION_REQUEST_QUEUE,
+                storageBucket=payload.get("storageBucket"),
+                storageKey=payload.get("storageKey"),
+                filename=payload.get("filename"),
+                mimeType=payload.get("mimeType"),
+            )
             await process_transcription_request(payload)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             logger.exception("Failed while consuming transcription request")
+            log_flow_error(
+                "redis.transcription_request.consumer_failed",
+                error=str(exc),
+            )
             await asyncio.sleep(2)
 
 
@@ -142,6 +225,13 @@ async def process_transcription_request(payload: dict[str, Any]) -> None:
     suffix = Path(payload.get("filename") or "recording").suffix or ".audio"
 
     try:
+        log_flow(
+            "storage.download.started",
+            meetingId=meeting_id,
+            storageBucket=payload["storageBucket"],
+            storageKey=payload["storageKey"],
+            filename=payload.get("filename"),
+        )
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
             temp_path = temp_file.name
 
@@ -152,7 +242,16 @@ async def process_transcription_request(payload: dict[str, Any]) -> None:
             temp_path,
         )
 
-        transcription = await asyncio.to_thread(transcribe_file, temp_path)
+        file_size = Path(temp_path).stat().st_size
+        log_flow(
+            "storage.download.completed",
+            meetingId=meeting_id,
+            storageBucket=payload["storageBucket"],
+            storageKey=payload["storageKey"],
+            localFileBytes=file_size,
+        )
+
+        transcription = await asyncio.to_thread(transcribe_file, temp_path, meeting_id)
         await publish_transcription_result(
             {
                 "meetingId": meeting_id,
@@ -160,14 +259,33 @@ async def process_transcription_request(payload: dict[str, Any]) -> None:
                 "transcription": transcription,
             }
         )
+        log_flow(
+            "redis.transcription_result.published",
+            meetingId=meeting_id,
+            queue=TRANSCRIPTION_RESULT_QUEUE,
+            status="completed",
+            transcriptCharacters=len(transcription["text"]),
+            segmentCount=len(transcription["segments"]),
+        )
     except Exception as exc:
         logger.exception("Transcription request failed for meeting %s", meeting_id)
+        log_flow_error(
+            "transcription.request.failed",
+            meetingId=meeting_id,
+            error=str(exc),
+        )
         await publish_transcription_result(
             {
                 "meetingId": meeting_id,
                 "status": "failed",
                 "error": str(exc),
             }
+        )
+        log_flow(
+            "redis.transcription_result.published",
+            meetingId=meeting_id,
+            queue=TRANSCRIPTION_RESULT_QUEUE,
+            status="failed",
         )
     finally:
         if "temp_path" in locals():
