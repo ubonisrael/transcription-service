@@ -14,7 +14,7 @@ import boto3
 import redis
 from botocore.config import Config
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from faster_whisper import WhisperModel
+from google import genai
 
 
 logger = logging.getLogger("transcription-service")
@@ -52,7 +52,7 @@ def log_flow_error(event: str, **details: Any) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    await asyncio.to_thread(get_model)
+    get_gemini_client()
     task = asyncio.create_task(queue_consumer_loop())
     try:
         yield
@@ -68,28 +68,12 @@ app = FastAPI(title="Smart Meeting Assistant Transcription Service", lifespan=li
 
 
 @lru_cache(maxsize=1)
-def get_model() -> WhisperModel:
-    model_size = os.getenv("WHISPER_MODEL_SIZE", "small")
-    device = os.getenv("WHISPER_DEVICE", "cpu")
-    compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
-    started_at = time.perf_counter()
-    log_flow(
-        "transcription.model.loading",
-        modelSize=model_size,
-        device=device,
-        computeType=compute_type,
-        cacheDir=os.getenv("HF_HOME") or os.getenv("HUGGINGFACE_HUB_CACHE") or "/root/.cache/huggingface",
-        hfHubDisableXet=os.getenv("HF_HUB_DISABLE_XET"),
-    )
-    model = WhisperModel(model_size, device=device, compute_type=compute_type)
-    log_flow(
-        "transcription.model.loaded",
-        modelSize=model_size,
-        device=device,
-        computeType=compute_type,
-        elapsedSeconds=round(time.perf_counter() - started_at, 2),
-    )
-    return model
+def get_gemini_client() -> genai.Client:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not configured")
+    log_flow("gemini.client.ready", model=os.getenv("GEMINI_TRANSCRIPTION_MODEL", "gemini-3.5-flash"))
+    return genai.Client(api_key=api_key)
 
 
 @lru_cache(maxsize=1)
@@ -145,7 +129,7 @@ async def transcribe(file: UploadFile = File(...)) -> dict:
           filename=file.filename,
           bytesWritten=bytes_written,
       )
-      result = transcribe_file(temp_path, meeting_id=None)
+      result = transcribe_file(temp_path, meeting_id=None, mime_type=file.content_type)
       log_flow(
           "http.transcribe.completed",
           filename=file.filename,
@@ -165,39 +149,150 @@ async def transcribe(file: UploadFile = File(...)) -> dict:
           Path(temp_path).unlink(missing_ok=True)
 
 
-def transcribe_file(file_path: str, meeting_id: str | None) -> dict:
+def transcribe_file(file_path: str, meeting_id: str | None, mime_type: str | None) -> dict:
     started_at = time.perf_counter()
+    model = os.getenv("GEMINI_TRANSCRIPTION_MODEL", "gemini-3.5-flash")
     log_flow(
-        "transcription.model.started",
+        "gemini.transcription.started",
         meetingId=meeting_id,
         filePath=file_path,
+        mimeType=mime_type,
+        model=model,
     )
-    segments, info = get_model().transcribe(file_path, vad_filter=True)
-    normalized_segments = [
-        {
-            "start": float(segment.start),
-            "end": float(segment.end),
-            "text": segment.text.strip(),
-        }
-        for segment in segments
-        if segment.text.strip()
-    ]
-    text = " ".join(segment["text"] for segment in normalized_segments)
+    uploaded_file = upload_gemini_file(file_path, meeting_id, mime_type)
+    try:
+        response = get_gemini_client().models.generate_content(
+            model=model,
+            contents=[transcription_prompt(), uploaded_file],
+        )
+        parsed = parse_transcription_response(response.text or "")
+    finally:
+        delete_gemini_file(uploaded_file)
 
     log_flow(
-        "transcription.model.completed",
+        "gemini.transcription.completed",
         meetingId=meeting_id,
-        language=info.language,
-        transcriptCharacters=len(text),
-        segmentCount=len(normalized_segments),
+        language=parsed["language"],
+        transcriptCharacters=len(parsed["text"]),
+        segmentCount=len(parsed["segments"]),
         elapsedSeconds=round(time.perf_counter() - started_at, 2),
     )
 
+    return parsed
+
+
+def upload_gemini_file(file_path: str, meeting_id: str | None, mime_type: str | None):
+    started_at = time.perf_counter()
+    file_size = Path(file_path).stat().st_size
+    log_flow(
+        "gemini.file_upload.started",
+        meetingId=meeting_id,
+        filePath=file_path,
+        mimeType=mime_type,
+        fileBytes=file_size,
+    )
+    uploaded_file = get_gemini_client().files.upload(file=file_path)
+    log_flow(
+        "gemini.file_upload.completed",
+        meetingId=meeting_id,
+        fileUri=getattr(uploaded_file, "uri", None),
+        fileName=getattr(uploaded_file, "name", None),
+        elapsedSeconds=round(time.perf_counter() - started_at, 2),
+    )
+    return uploaded_file
+
+
+def delete_gemini_file(uploaded_file: Any) -> None:
+    file_name = getattr(uploaded_file, "name", None)
+    if not file_name:
+        return
+    try:
+        get_gemini_client().files.delete(name=file_name)
+        log_flow("gemini.file_deleted", fileName=file_name)
+    except Exception as exc:
+        log_flow_error("gemini.file_delete.failed", fileName=file_name, error=str(exc))
+
+
+def transcription_prompt() -> str:
+    return """
+Generate a detailed transcript of this meeting recording.
+
+Return only valid JSON with this exact shape:
+{
+  "language": "primary BCP-47 language code, such as en",
+  "segments": [
+    {
+      "start": 0.0,
+      "end": 12.4,
+      "text": "spoken words for this segment"
+    }
+  ]
+}
+
+Use seconds from the beginning of the recording for start and end.
+If exact timestamps are uncertain, provide your best approximate timestamps.
+Do not include markdown fences or explanatory text.
+""".strip()
+
+
+def parse_transcription_response(response_text: str) -> dict:
+    payload = extract_json(response_text)
+    segments = [
+        normalize_segment(segment)
+        for segment in payload.get("segments", [])
+        if str(segment.get("text", "")).strip()
+    ]
+    if not segments and response_text.strip():
+        segments = [{"start": 0.0, "end": 0.0, "text": response_text.strip()}]
+
+    text = " ".join(segment["text"] for segment in segments)
     return {
         "text": text,
-        "segments": normalized_segments,
-        "language": info.language,
+        "segments": segments,
+        "language": payload.get("language") or "unknown",
     }
+
+
+def extract_json(response_text: str) -> dict[str, Any]:
+    cleaned = response_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.removeprefix("```json").removeprefix("```").strip()
+        cleaned = cleaned.removesuffix("```").strip()
+
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            return {"language": "unknown", "segments": [{"start": 0.0, "end": 0.0, "text": response_text}]}
+        return json.loads(cleaned[start : end + 1])
+
+
+def normalize_segment(segment: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "start": parse_seconds(segment.get("start", segment.get("start_seconds", 0.0))),
+        "end": parse_seconds(segment.get("end", segment.get("end_seconds", 0.0))),
+        "text": str(segment.get("text", "")).strip(),
+    }
+
+
+def parse_seconds(value: Any) -> float:
+    if isinstance(value, (int, float)):
+        return float(value)
+
+    value_text = str(value).strip()
+    if ":" not in value_text:
+        try:
+            return float(value_text)
+        except ValueError:
+            return 0.0
+
+    parts = [float(part) for part in value_text.split(":")]
+    total = 0.0
+    for part in parts:
+        total = total * 60 + part
+    return total
 
 
 async def queue_consumer_loop() -> None:
@@ -266,7 +361,12 @@ async def process_transcription_request(payload: dict[str, Any]) -> None:
             localFileBytes=file_size,
         )
 
-        transcription = await asyncio.to_thread(transcribe_file, temp_path, meeting_id)
+        transcription = await asyncio.to_thread(
+            transcribe_file,
+            temp_path,
+            meeting_id,
+            payload.get("mimeType"),
+        )
         await publish_transcription_result(
             {
                 "meetingId": meeting_id,
